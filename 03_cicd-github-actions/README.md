@@ -432,9 +432,20 @@ Deux jobs en sequence grace a needs :
 - render : resout les entrees (selon que l'on vient du dispatch ou du lancement manuel),
   installe ytt, rend la config Carvel en injectant image et tag, et publie rendered.yaml
   comme artefact. En environnement prod, il ajoute values-prod.yaml et l'overlay.
-- deploy : needs render. Telecharge l'artefact, installe kapp, s'authentifie a Google
-  (secret GKE_SA_KEY), recupere les acces GKE, verifie qu'ingress-nginx est present
-  (et l'installe avec helm s'il manque, voir C.5 pour les droits), puis kapp deploy.
+- deploy : needs render. Telecharge l'artefact, installe kapp, configure l'acces au
+  cluster, verifie qu'ingress-nginx est present (et l'installe avec helm s'il manque),
+  puis kapp deploy.
+
+L'acces au cluster se fait selon l'un de deux modes, choisis automatiquement :
+- mode kubeconfig, si le secret KUBE_CONFIG existe : un kubeconfig portant le jeton
+  d'un ServiceAccount KUBERNETES. Aucun droit IAM Google n'est necessaire. C'est le
+  mode a utiliser quand l'IAM du projet est verrouille (projets bac a sable).
+- mode gcloud, sinon : cle de compte de service GOOGLE (GKE_SA_KEY), puis
+  get-gke-credentials. Il exige container.clusters.get cote IAM Google.
+
+Un secret ne peut pas etre teste dans un "if:" GitHub Actions : un premier step lit
+KUBE_CONFIG et expose le mode choisi en output (steps.access.outputs.mode), que les
+steps suivants testent.
 
 ## C.4 - Les secrets a configurer
 
@@ -449,9 +460,20 @@ apres enregistrement : en cas de doute sur une valeur, on la remplace.
 |---|---|---|---|
 | odoo-app | CD_DISPATCH_TOKEN | PAT GitHub ayant acces a odoo-deploy | job trigger-deploy (ci.yml) |
 | odoo-app | (aucun autre) | GITHUB_TOKEN est fourni automatiquement | push dans GHCR |
-| odoo-deploy | GKE_SA_KEY | cle JSON complete du compte de service Google | google-github-actions/auth |
-| odoo-deploy | GKE_CLUSTER | nom du cluster (ex. odoo-cluster) | get-gke-credentials |
-| odoo-deploy | GKE_LOCATION | region ou zone du cluster (ex. europe-west1) | get-gke-credentials |
+| odoo-deploy | KUBE_CONFIG | kubeconfig du ServiceAccount Kubernetes github-deployer | mode kubeconfig |
+| odoo-deploy | GKE_SA_KEY | cle JSON complete du compte de service Google | mode gcloud |
+| odoo-deploy | GKE_CLUSTER | nom du cluster (ex. odoo-cluster) | mode gcloud |
+| odoo-deploy | GKE_LOCATION | region ou zone du cluster (ex. europe-west1) | mode gcloud |
+
+Dans odoo-deploy, il faut SOIT KUBE_CONFIG, SOIT le trio GKE_SA_KEY / GKE_CLUSTER /
+GKE_LOCATION. Si KUBE_CONFIG est defini, il est prioritaire et les trois autres sont
+ignores.
+
+Lequel choisir ?
+- Tu peux accorder des roles IAM sur le projet -> mode gcloud (C.5), plus proche de
+  la production : identite Google, droits geres dans IAM.
+- Tu ne peux pas (erreur "Policy update access denied" sur add-iam-policy-binding,
+  ou "required container.clusters.get permission" dans la CD) -> mode kubeconfig.
 
 Pourquoi pas de secret pour le registry : la CI pousse dans GHCR (ghcr.io) avec le
 GITHUB_TOKEN, cree automatiquement par GitHub a chaque execution et valable
@@ -511,13 +533,94 @@ gcloud iam service-accounts keys delete <KEY_ID> --iam-account="$SA_EMAIL"
 
 Projet bac a sable (playground-s-...) :
 - le projet est recree regulierement : le compte de service, la cle et souvent le
-  cluster disparaissent avec lui. Mettre alors a jour les TROIS secrets de
-  odoo-deploy (GKE_SA_KEY, GKE_CLUSTER, GKE_LOCATION) ;
-- si un compte de service est deja fourni (ex. cli-service-account-1), verifier ses
-  roles avant de l'utiliser (voir C.5) ;
+  cluster disparaissent avec lui. Mettre alors a jour les secrets de odoo-deploy ;
+- un compte de service fourni par le bac a sable (ex. cli-service-account-1) n'a
+  souvent AUCUN role, et ton compte ne peut pas lui en donner : passer au mode
+  kubeconfig (sous-section suivante) ;
 - si la creation de cle est refusee (constraints/iam.disableServiceAccountKeyCreation),
-  la cle JSON n'est pas possible : utiliser Workload Identity Federation (hors scope
-  de ce sprint) ou un projet GCP personnel.
+  meme conclusion : mode kubeconfig.
+
+### odoo-deploy : KUBE_CONFIG (mode kubeconfig, sans IAM Google)
+
+Principe : on cree dans le cluster une identite Kubernetes (ServiceAccount)
+dediee a GitHub, on lui donne des droits par RBAC Kubernetes, et on fournit a la CD
+un kubeconfig qui s'authentifie avec son jeton. L'API Kubernetes de GKE accepte ce
+jeton directement : Google IAM n'intervient pas.
+
+Ne PAS utiliser son propre kubeconfig (celui de gcloud get-credentials) : il
+s'authentifie avec TON compte Google via gke-gcloud-auth-plugin. Il ne fonctionne pas
+sur un runner GitHub, et il exposerait ton identite.
+
+Pre-requis : un kubectl deja connecte au cluster avec ton compte (Etape 6).
+
+```bash
+# 1. L'identite Kubernetes de la CD
+kubectl create serviceaccount github-deployer -n kube-system
+
+# 2. Ses droits. cluster-admin pour rester simple en bac a sable : kapp gere aussi
+#    le Namespace (objet cluster-scoped) et la CD peut installer ingress-nginx.
+#    Hors lab : un ClusterRole limite aux objets reellement deployes.
+kubectl create clusterrolebinding github-deployer \
+  --clusterrole=cluster-admin --serviceaccount=kube-system:github-deployer
+
+# 3. Un jeton longue duree rattache au ServiceAccount (Secret de type
+#    service-account-token : Kubernetes y ecrit le jeton automatiquement)
+kubectl apply -f - <<'EOF'
+apiVersion: v1
+kind: Secret
+metadata:
+  name: github-deployer-token
+  namespace: kube-system
+  annotations:
+    kubernetes.io/service-account.name: github-deployer
+type: kubernetes.io/service-account-token
+EOF
+
+# 4. Construire le kubeconfig : adresse de l'API + certificat du cluster + jeton
+SERVER=$(kubectl config view --minify -o jsonpath='{.clusters[0].cluster.server}')
+CA=$(kubectl config view --raw --minify -o jsonpath='{.clusters[0].cluster.certificate-authority-data}')
+TOKEN=$(kubectl get secret github-deployer-token -n kube-system -o jsonpath='{.data.token}' | base64 -d)
+
+cat > github-kubeconfig.yaml <<EOF
+apiVersion: v1
+kind: Config
+clusters:
+- name: gke
+  cluster:
+    server: $SERVER
+    certificate-authority-data: $CA
+users:
+- name: github-deployer
+  user:
+    token: $TOKEN
+contexts:
+- name: gke
+  context: {cluster: gke, user: github-deployer}
+current-context: gke
+EOF
+
+# 5. Tester SANS gcloud : doit lister les noeuds
+KUBECONFIG=github-kubeconfig.yaml kubectl get nodes
+
+# 6. Enregistrer le secret, puis supprimer le fichier local
+gh secret set KUBE_CONFIG --repo <owner>/odoo-deploy < github-kubeconfig.yaml
+rm -f github-kubeconfig.yaml
+```
+
+Sans la CLI gh : coller le contenu complet de github-kubeconfig.yaml dans un secret
+KUBE_CONFIG (Settings -> Secrets and variables -> Actions).
+
+Points de vigilance :
+- Ce jeton donne un acces administrateur au cluster et n'expire pas : il ne doit
+  jamais etre commite ni partage.
+- Revocation immediate (fuite, fin du lab) : supprimer le Secret. Le jeton devient
+  invalide aussitot.
+  `kubectl delete secret github-deployer-token -n kube-system`
+- Le kubeconfig vise UN cluster precis (adresse + certificat). Si le cluster est
+  recree (nouveau bac a sable), refaire les etapes 1 a 6.
+- L'API du cluster doit etre joignable depuis Internet (endpoint public, comportement
+  par defaut du cluster cree a l'Etape 5) : les runners GitHub ne sont pas dans ton
+  reseau Google.
 
 ### Enregistrer les secrets en ligne de commande (optionnel)
 
@@ -553,9 +656,10 @@ gh secret list --repo <owner>/odoo-deploy
   de l'image ; l'input "image" du lancement manuel de la CD doit aussi etre en
   minuscules.
 
-## C.5 - Preparer le compte de service Google (une fois)
+## C.5 - Preparer le compte de service Google (une fois, mode gcloud uniquement)
 
-Ces commandes creent le compte que la CD utilisera, avec juste les droits necessaires.
+Ces commandes creent le compte que la CD utilisera en mode gcloud, avec juste les
+droits necessaires. Inutile en mode kubeconfig (secret KUBE_CONFIG, voir C.4).
 
 ```bash
 export SA_NAME="gh-deployer"
@@ -661,9 +765,23 @@ lancement manuel de la CD, saisir l'input image en minuscules.
 Le package GHCR est prive par defaut et le cluster n'a pas d'identifiant GHCR. Le
 rendre public (voir C.4, Reglages GitHub a verifier).
 
-### get-gke-credentials echoue
-Verifier GKE_CLUSTER et GKE_LOCATION, et que le compte de service a bien
-roles/container.developer. Le plugin gke-gcloud-auth-plugin est installe par l'action.
+### get-gke-credentials echoue : required "container.clusters.get" permission(s)
+Mode gcloud uniquement. Dans l'ordre :
+1. GKE_CLUSTER et GKE_LOCATION doivent etre EXACTEMENT les colonnes NAME et LOCATION
+   de `gcloud container clusters list` (un cluster introuvable donne la meme erreur).
+2. Le cluster doit etre dans le projet de la cle (champ project_id du JSON).
+3. Le compte de service doit avoir roles/container.developer (ou plus) :
+   `gcloud projects get-iam-policy <PROJET> --flatten="bindings[].members" --filter="bindings.members:<email>" --format="value(bindings.role)"`
+Si tu ne peux pas lui donner ce role ("Policy update access denied"), passer au mode
+kubeconfig (C.4, secret KUBE_CONFIG).
+
+### error: You must be logged in to the server (Unauthorized) - mode kubeconfig
+Le jeton de KUBE_CONFIG n'est plus valide : Secret github-deployer-token supprime,
+ou cluster recree. Refaire la procedure KUBE_CONFIG (C.4) et remplacer le secret.
+
+### Unable to connect to the server / i/o timeout - mode kubeconfig
+L'API du cluster n'est pas joignable depuis GitHub : endpoint prive ou "authorized
+networks" active sur le cluster. Verifier l'adresse server: du kubeconfig.
 
 ### L'Ingress n'a pas d'ADDRESS / l'application n'est pas joignable
 ingress-nginx n'est pas installe ou pas pret : `kubectl get pods -n ingress-nginx`
@@ -677,7 +795,8 @@ fois les pods ingress-nginx en Running (c'est le role du --wait de helm).
 
 ### La CD echoue sur l'installation d'ingress-nginx (forbidden ... clusterroles)
 Le compte de service n'a que roles/container.developer : installer ingress-nginx une
-fois a la main (Etape 7), ou lui accorder roles/container.admin (voir C.5).
+fois a la main (Etape 7), ou lui accorder roles/container.admin (voir C.5). En mode
+kubeconfig, verifier que le ClusterRoleBinding github-deployer existe (cluster-admin).
 
 ### kapp: Error: Asking for confirmation
 En CI, kapp doit tourner avec --yes (non interactif). C'est deja le cas dans cd.yml.
