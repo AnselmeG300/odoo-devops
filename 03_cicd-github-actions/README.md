@@ -438,14 +438,120 @@ Deux jobs en sequence grace a needs :
 
 ## C.4 - Les secrets a configurer
 
-Dans odoo-app (Settings -> Secrets and variables -> Actions) :
-- CD_DISPATCH_TOKEN : un PAT avec le droit "repo" sur odoo-deploy (pour le dispatch).
-  Le GITHUB_TOKEN suffit pour pousser dans GHCR, pas besoin de secret pour le registry.
+Les secrets se configurent dans chaque depot GitHub :
+Settings -> Secrets and variables -> Actions -> New repository secret.
+Un secret est chiffre, masque dans les logs (remplace par ***) et jamais relisible
+apres enregistrement : en cas de doute sur une valeur, on la remplace.
 
-Dans odoo-deploy :
-- GKE_SA_KEY : la cle JSON du compte de service Google (contenu complet du fichier).
-- GKE_CLUSTER : le nom du cluster (ex. odoo-cluster).
-- GKE_LOCATION : la region du cluster (ex. europe-west1).
+### Vue d'ensemble
+
+| Depot | Secret | Contenu | Utilise par |
+|---|---|---|---|
+| odoo-app | CD_DISPATCH_TOKEN | PAT GitHub ayant acces a odoo-deploy | job trigger-deploy (ci.yml) |
+| odoo-app | (aucun autre) | GITHUB_TOKEN est fourni automatiquement | push dans GHCR |
+| odoo-deploy | GKE_SA_KEY | cle JSON complete du compte de service Google | google-github-actions/auth |
+| odoo-deploy | GKE_CLUSTER | nom du cluster (ex. odoo-cluster) | get-gke-credentials |
+| odoo-deploy | GKE_LOCATION | region ou zone du cluster (ex. europe-west1) | get-gke-credentials |
+
+Pourquoi pas de secret pour le registry : la CI pousse dans GHCR (ghcr.io) avec le
+GITHUB_TOKEN, cree automatiquement par GitHub a chaque execution et valable
+uniquement pour GitHub. Le job build declare "permissions: packages: write" pour
+l'autoriser a pousser. Ce jeton ne donne AUCUN acces a Google : pousser dans Artifact
+Registry demanderait une identite Google (voir la note en fin de C.5).
+
+### odoo-app : CD_DISPATCH_TOKEN
+
+Le GITHUB_TOKEN ne donne des droits que sur le depot COURANT : il ne peut pas
+declencher un workflow dans odoo-deploy. Il faut un Personal Access Token (PAT).
+
+Option recommandee, PAT fine-grained (droits limites a un seul depot) :
+1. GitHub -> Settings (du profil) -> Developer settings -> Personal access tokens ->
+   Fine-grained tokens -> Generate new token.
+2. Resource owner : ton compte. Repository access : Only select repositories ->
+   odoo-deploy.
+3. Permissions -> Repository permissions -> Contents : Read and write
+   (requis par l'API repository_dispatch).
+4. Expiration : la plus courte compatible avec le lab (ex. 30 jours).
+5. Copier le jeton (affiche une seule fois) dans le secret CD_DISPATCH_TOKEN de odoo-app.
+
+Alternative, PAT classic : scope "repo". Plus simple, mais il donne acces a TOUS tes
+depots : a eviter hors lab.
+
+### odoo-deploy : GKE_CLUSTER et GKE_LOCATION
+
+```bash
+gcloud container clusters list
+# NAME          LOCATION      ...
+# odoo-cluster  europe-west1  ...
+```
+
+- NAME     -> GKE_CLUSTER
+- LOCATION -> GKE_LOCATION (reprendre la valeur exacte : region "europe-west1" ou
+  zone "europe-west1-b" selon la facon dont le cluster a ete cree).
+
+Ce ne sont pas des valeurs sensibles : elles pourraient etre des "Variables" GitHub
+(onglet Variables, lues via vars.X) plutot que des secrets. Le workflow les lit en
+secrets.X : si tu les passes en variables, adapter cd.yml en consequence.
+
+### odoo-deploy : GKE_SA_KEY
+
+La cle JSON du compte de service cree en C.5. Coller le fichier ENTIER, de la
+premiere accolade { a la derniere }.
+
+Regles de securite :
+- ne jamais committer la cle, ni la coller dans un ticket, un chat ou une capture ;
+- supprimer le fichier local juste apres l'avoir enregistree dans GitHub ;
+- en cas de fuite : supprimer la cle cote Google, en generer une nouvelle, puis
+  mettre a jour le secret :
+
+```bash
+gcloud iam service-accounts keys list --iam-account="$SA_EMAIL"
+gcloud iam service-accounts keys delete <KEY_ID> --iam-account="$SA_EMAIL"
+```
+
+Projet bac a sable (playground-s-...) :
+- le projet est recree regulierement : le compte de service, la cle et souvent le
+  cluster disparaissent avec lui. Mettre alors a jour les TROIS secrets de
+  odoo-deploy (GKE_SA_KEY, GKE_CLUSTER, GKE_LOCATION) ;
+- si un compte de service est deja fourni (ex. cli-service-account-1), verifier ses
+  roles avant de l'utiliser (voir C.5) ;
+- si la creation de cle est refusee (constraints/iam.disableServiceAccountKeyCreation),
+  la cle JSON n'est pas possible : utiliser Workload Identity Federation (hors scope
+  de ce sprint) ou un projet GCP personnel.
+
+### Enregistrer les secrets en ligne de commande (optionnel)
+
+Avec la CLI GitHub (gh auth login au prealable). Les valeurs sont lues sur l'entree
+standard ou depuis un fichier, elles n'apparaissent donc pas dans l'historique shell :
+
+```bash
+# odoo-app
+gh secret set CD_DISPATCH_TOKEN --repo <owner>/odoo-app      # coller le PAT puis Entree
+
+# odoo-deploy
+gh secret set GKE_SA_KEY   --repo <owner>/odoo-deploy < key.json && rm -f key.json
+gh secret set GKE_CLUSTER  --repo <owner>/odoo-deploy --body "odoo-cluster"
+gh secret set GKE_LOCATION --repo <owner>/odoo-deploy --body "europe-west1"
+
+# Verifier (seuls les noms sont affiches, jamais les valeurs)
+gh secret list --repo <owner>/odoo-app
+gh secret list --repo <owner>/odoo-deploy
+```
+
+### Reglages GitHub a verifier (pas des secrets, mais bloquants)
+
+- Nom du depot de deploiement : la CI vise <owner>/odoo-deploy. Le nom doit etre
+  exact, sous le meme proprietaire que odoo-app.
+- Workflow permissions (Settings -> Actions -> General) : si l'organisation impose
+  la lecture seule, le "packages: write" du job build est refuse (push GHCR en echec).
+- Visibilite de l'image GHCR : un package GHCR est PRIVE par defaut, et le cluster
+  n'a aucun identifiant GHCR (pas d'imagePullSecrets). Apres le premier push sur
+  main : profil GitHub -> Packages -> odoo-custom -> Package settings ->
+  Change visibility -> Public. Sinon le pod odoo reste en ImagePullBackOff.
+- Nom d'image en minuscules : Docker refuse les majuscules. La CI convertit le
+  proprietaire GitHub (ex. AnselmeG300 -> anselmeg300) avant de construire le nom
+  de l'image ; l'input "image" du lancement manuel de la CD doit aussi etre en
+  minuscules.
 
 ## C.5 - Preparer le compte de service Google (une fois)
 
@@ -458,6 +564,11 @@ export SA_EMAIL="$SA_NAME@$PROJECT_ID.iam.gserviceaccount.com"
 # 1. Creer le compte de service
 gcloud iam service-accounts create "$SA_NAME" \
   --display-name="GitHub Actions deployer"
+
+# Compte deja fourni par un bac a sable ? Verifier ses roles au lieu d'en creer un :
+#   gcloud projects get-iam-policy "$PROJECT_ID" --flatten="bindings[].members" \
+#     --filter="bindings.members:<email-du-compte>" --format="value(bindings.role)"
+# Il faut container.developer (ou container.admin / editor / owner).
 
 # 2. Lui donner les droits : deployer sur GKE + lire les images
 gcloud projects add-iam-policy-binding "$PROJECT_ID" \
@@ -483,8 +594,11 @@ rm -f key.json
 Note registry dans la CI automatisee : la CI pousse ici dans GHCR (ghcr.io), zero
 configuration avec le GITHUB_TOKEN. En Phase 1 manuelle, on a pousse dans Artifact
 Registry (Google). Les deux approches sont montrees volontairement. Pour tout faire
-chez Google, remplacer la connexion GHCR par une authentification Artifact Registry
-dans la CI, et adapter env.REGISTRY et env.IMAGE_NAME.
+chez Google, il faudrait une identite Google dans la CI (le GITHUB_TOKEN n'y donne
+aucun acces) : compte de service avec roles/artifactregistry.writer, sa cle en secret
+de odoo-app, connexion docker/login-action avec username "_json_key", et adaptation de
+env.REGISTRY et du nom d'image calcule dans le step "meta". Avantage : le cluster tire
+alors les images du meme projet sans qu'elles soient publiques.
 
 ## C.6 - Derouler la pipeline
 
@@ -538,6 +652,14 @@ depot cible (repository:) doit etre exact. L'erreur est souvent un 404 silencieu
 ### denied: permission_denied sur le push d'image (GHCR)
 Le job build doit avoir permissions: packages: write, et l'image doit etre prefixee par
 ghcr.io/OWNER.
+
+### repository name must be lowercase
+Le nom d'image contient des majuscules. La CI le convertit deja en minuscules ; pour un
+lancement manuel de la CD, saisir l'input image en minuscules.
+
+### ImagePullBackOff sur le pod odoo (image ghcr.io)
+Le package GHCR est prive par defaut et le cluster n'a pas d'identifiant GHCR. Le
+rendre public (voir C.4, Reglages GitHub a verifier).
 
 ### get-gke-credentials echoue
 Verifier GKE_CLUSTER et GKE_LOCATION, et que le compte de service a bien
