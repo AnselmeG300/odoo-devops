@@ -341,16 +341,31 @@ ytt -f config/ \
 # Verifier l'image qui sera deployee
 grep "image:" rendered.yaml | grep odoo
 
-# Deployer l'application sur GKE
-kapp deploy -a odoo -n odoo -f rendered.yaml
+# Deployer l'application sur GKE. Pas de -n : le namespace odoo est cree par
+# rendered.yaml ; kapp stocke l'etat de l'application dans le namespace "default".
+kapp deploy -a odoo -f rendered.yaml
 cd ..
 ```
+
+Pourquoi pas de `-n odoo` sur kapp :
+- l'option -n de kapp ne designe PAS le namespace des objets deployes (il est deja
+  ecrit dans chaque manifest), mais celui ou kapp range l'etat de l'application
+  (une ConfigMap "odoo") ;
+- sur un cluster neuf, le namespace odoo n'existe pas encore au moment ou kapp veut y
+  ecrire cet etat : erreur `namespaces "odoo" not found`. Sans -n, kapp utilise
+  "default", qui existe toujours, puis cree odoo depuis rendered.yaml ;
+- regle de coherence : TOUTES les commandes kapp (deploy, inspect, delete) doivent
+  utiliser le meme namespace d'etat. Ici : jamais de -n. Une commande avec -n odoo
+  ne retrouverait pas l'application, ou en creerait une seconde en conflit.
+
+Supprimer l'application (tous ses objets, y compris le namespace odoo) :
+`kapp delete -a odoo`
 
 ## Etape 9 - Verifier le deploiement et l'acces depuis Internet
 
 ```bash
 kubectl get pods -n odoo -w         # attendre odoo et postgresql en Running 2/2
-kapp inspect -a odoo -n odoo --tree
+kapp inspect -a odoo --tree
 
 # L'Ingress doit afficher l'IP publique du load balancer dans ADDRESS
 kubectl get ingress -n odoo
@@ -434,7 +449,8 @@ Deux jobs en sequence grace a needs :
   comme artefact. En environnement prod, il ajoute values-prod.yaml et l'overlay.
 - deploy : needs render. Telecharge l'artefact, installe kapp, configure l'acces au
   cluster, verifie qu'ingress-nginx est present (et l'installe avec helm s'il manque),
-  puis kapp deploy.
+  puis kapp deploy -a odoo, sans -n (meme commande qu'a l'Etape 8 : le namespace odoo
+  est cree par rendered.yaml, l'etat kapp est range dans "default").
 
 L'acces au cluster se fait selon l'un de deux modes, choisis automatiquement :
 - mode kubeconfig, si le secret KUBE_CONFIG existe : un kubeconfig portant le jeton
@@ -797,6 +813,11 @@ fois les pods ingress-nginx en Running (c'est le role du --wait de helm).
 Le compte de service n'a que roles/container.developer : installer ingress-nginx une
 fois a la main (Etape 7), ou lui accorder roles/container.admin (voir C.5). En mode
 kubeconfig, verifier que le ClusterRoleBinding github-deployer existe (cluster-admin).
+
+### kapp: Error: namespaces "odoo" not found
+La commande kapp contient -n odoo : kapp tente alors d'enregistrer l'etat de
+l'application dans ce namespace, qui n'existe pas encore sur un cluster neuf. Lancer
+kapp SANS -n (le namespace est cree par rendered.yaml), comme dans cd.yml.
 
 ### kapp: Error: Asking for confirmation
 En CI, kapp doit tourner avec --yes (non interactif). C'est deja le cas dans cd.yml.
