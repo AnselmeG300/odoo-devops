@@ -1,0 +1,60 @@
+name: Terraform - Infrastructure GKE
+
+# =============================================================================
+# PIPELINE INFRASTRUCTURE (Phase 2)
+# =============================================================================
+# Rejoue la Phase 1 manuelle dans un workflow :
+#   - sur une Pull Request : fmt, init, validate, plan (on regarde, on n'applique pas)
+#   - sur un push main      : apply (on applique reellement)
+#
+# Prerequis : l'etat doit etre dans un bucket GCS (backend.tf decommente), sinon
+# chaque execution repart d'un etat vide. Voir le README, Partie C.
+# =============================================================================
+
+on:
+  push:
+    branches: [main]
+    paths: ['04_terraform-gke/terraform/**']
+  pull_request:
+    paths: ['04_terraform-gke/terraform/**']
+  workflow_dispatch:
+
+env:
+  TF_WORKING_DIR: 04_terraform-gke/terraform
+
+jobs:
+  terraform:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ${{ env.TF_WORKING_DIR }}
+    steps:
+      - name: Recuperer le code
+        uses: actions/checkout@v4
+
+      - name: Installer Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.9.8
+
+      - name: S'authentifier aupres de Google Cloud
+        uses: google-github-actions/auth@v2
+        with:
+          # cle JSON du compte de service Terraform (secret GitHub)
+          credentials_json: ${{ secrets.TF_SA_KEY }}
+
+      - name: Verifier le formatage
+        run: terraform fmt -check -recursive
+
+      - name: Initialiser (backend GCS)
+        run: terraform init -input=false
+
+      - name: Valider la configuration
+        run: terraform validate
+
+      - name: Planifier
+        run: terraform plan -no-color -input=false
+
+      - name: Appliquer (sur main uniquement)
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        run: terraform apply -auto-approve -input=false

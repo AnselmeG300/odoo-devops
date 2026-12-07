@@ -1,0 +1,9 @@
+# Ne JAMAIS committer ces fichiers
+*.tfstate
+*.tfstate.*
+.terraform/
+.terraform.lock.hcl
+terraform.tfvars
+key.json
+*-key.json
+crash.log
