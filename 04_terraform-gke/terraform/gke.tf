@@ -19,6 +19,10 @@ resource "google_container_cluster" "primary" {
   network    = google_compute_network.vpc.id
   subnetwork = google_compute_subnetwork.subnet.id
 
+  # Cluster regional, mais noeuds dans une seule zone : 1 noeud par node pool au
+  # lieu de 1 par zone de la region (quotas du playground).
+  node_locations = [var.zone]
+
   # VPC-native : les Pods et Services prennent leurs IP dans les plages
   # secondaires definies dans network.tf.
   ip_allocation_policy {
@@ -37,6 +41,17 @@ resource "google_container_cluster" "primary" {
   # En lab, on autorise la suppression du cluster par terraform destroy.
   # En production, passer a true pour eviter une suppression accidentelle.
   deletion_protection = false
+
+  # L'API GKE doit etre activee avant (voir apis.tf).
+  depends_on = [google_project_service.apis]
+
+  lifecycle {
+    # Erreur claire au plan si la zone n'est pas dans la region choisie.
+    precondition {
+      condition     = startswith(var.zone, "${var.region}-")
+      error_message = "La variable zone doit appartenir a la region (ex. region = us-east4 => zone = us-east4-a)."
+    }
+  }
 }
 
 resource "google_container_node_pool" "primary_nodes" {
@@ -44,7 +59,10 @@ resource "google_container_node_pool" "primary_nodes" {
   location = var.region
   cluster  = google_container_cluster.primary.name
 
-  node_count = var.node_count
+  # node_count est un nombre de noeuds PAR ZONE : avec une seule zone, on a
+  # exactement node_count noeuds.
+  node_locations = [var.zone]
+  node_count     = var.node_count
 
   node_config {
     machine_type = var.node_machine_type

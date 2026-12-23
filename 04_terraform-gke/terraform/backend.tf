@@ -8,11 +8,15 @@
 # En Phase 2 (pipeline), l'etat doit etre PARTAGE et verrouille, sinon deux
 # executions se marchent dessus. On le met alors dans un bucket GCS. Decommenter
 # le bloc ci-dessous apres avoir cree le bucket (voir le README, Partie C).
+#
+# Le nom du bucket n'est PAS ecrit ici : il change a chaque nouveau playground.
+# On le donne a l'init (configuration partielle du backend) :
+#   terraform init -backend-config="bucket=PROJECT_ID-tfstate"
+# En pipeline, il vient de la variable GitHub TF_STATE_BUCKET.
 # =============================================================================
 
 # terraform {
 #   backend "gcs" {
-#     bucket = "mon-projet-tfstate"   # bucket GCS a creer au prealable
 #     prefix = "gke/odoo"             # dossier logique dans le bucket
 #   }
 # }

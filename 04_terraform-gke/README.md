@@ -38,7 +38,8 @@ KillerCoda est le poste de pilotage, GCP est la cible.
   terraform/
     versions.tf                 versions de Terraform et du provider Google
     providers.tf                configuration du provider Google
-    variables.tf                parametres d'entree (projet, region, tailles, manage_iam)
+    variables.tf                parametres d'entree (projet, region, zone, tailles, manage_iam)
+    apis.tf                     activation des API Compute, GKE, Artifact Registry
     network.tf                  VPC + sous-reseau + plages secondaires (pods, services)
     gke.tf                      cluster GKE VPC-native + node pool
     iam.tf                      comptes de service + roles IAM (conditionnes par manage_iam)
@@ -49,6 +50,13 @@ KillerCoda est le poste de pilotage, GCP est la cible.
     .gitignore                  protege l'etat, la cle et les tfvars
   .github/workflows/terraform.yml   pipeline fmt/init/validate/plan/apply (Phase 2)
 ```
+
+Important : comme au Sprint 3, ce dossier devient un depot GitHub SEPARE en Phase 2.
+Le CONTENU de 04_terraform-gke/ devient la racine du depot (le dossier .github/ doit
+etre a la racine, sinon GitHub ignore le workflow).
+
+Nom du depot utilise dans les exemples : odoo-infra (a cote de odoo-app et
+odoo-deploy du Sprint 3).
 
 ---
 
@@ -98,6 +106,10 @@ KillerCoda est le poste de pilotage, GCP est la cible.
 
 ## A.2 - Les objets Google Cloud crees
 
+- API (google_project_service) : un projet neuf n'a pas les API Compute, GKE et
+  Artifact Registry activees. Terraform les active avant de creer le reste
+  (depends_on), ce qui remplace le "gcloud services enable" du Sprint 3.
+
 - VPC (google_compute_network) : un reseau prive isole. On desactive la creation
   automatique de sous-reseaux pour creer le notre explicitement.
 
@@ -112,7 +124,10 @@ KillerCoda est le poste de pilotage, GCP est la cible.
   moderne.
 
 - Cluster GKE (google_container_cluster) : le cluster Kubernetes manage. On lui
-  rattache le VPC, le sous-reseau et les plages secondaires.
+  rattache le VPC, le sous-reseau et les plages secondaires. Il est regional (plan de
+  controle replique dans la region), mais ses noeuds sont places dans une seule zone
+  (node_locations = [var.zone]) : sinon GKE cree node_count noeuds PAR zone, soit
+  3 fois plus, ce qui depasse vite les quotas du playground.
 
 - Node pool (google_container_node_pool) : un groupe de noeuds de meme type, gere
   separement du cluster. On y fixe le type de machine, le nombre de noeuds, le compte
@@ -163,26 +178,53 @@ ytt version
 kapp version
 ```
 
-### La cle du compte de service (authentification)
+### L'authentification : le compte principal
 
-Le provider Google et gcloud s'authentifient avec une CLE de compte de service au
-format JSON (le fichier que tu as recupere depuis la console). On la pose dans un
-fichier local key.json, JAMAIS committe (il est dans .gitignore).
+Sur le playground, le compte de service fourni (cli-service-account-1) n'a pas assez de
+droits pour creer le reseau, le cluster ou le depot d'images. Le compte principal
+(cloud_user_p_xxx@linuxacademygclabs.com) ne peut pas non plus lui en donner, ni creer
+un autre compte de service. On utilise donc directement le COMPTE PRINCIPAL, avec les
+identifiants par defaut de l'application (ADC, Application Default Credentials) :
 
 ```bash
-# Enregistrer la cle (ne pas la coller dans un fichier du depot git)
-nano key.json        # coller le contenu JSON, enregistrer
+# Surtout pas de cle de compte de service en parallele : elle serait prioritaire
+unset GOOGLE_APPLICATION_CREDENTIALS
 
-# Pour Terraform : variable d'environnement lue automatiquement par le provider
-export GOOGLE_APPLICATION_CREDENTIALS="$PWD/key.json"
-
-# Pour gcloud : activer le compte de service
-gcloud auth activate-service-account --key-file=key.json
+# Pour gcloud : se connecter avec le compte principal
+# (inutile dans Cloud Shell : on y est deja connecte en cloud_user_p_xxx)
+gcloud auth login --no-launch-browser
 gcloud config set project PROJECT_ID    # ex. playground-s-11-xxxx
+
+# Pour Terraform : generer les ADC du compte principal
+# (dans Cloud Shell, repondre Y a l'avertissement "running on a Google Compute
+#  Engine virtual machine", et y a la proposition d'activer cloudresourcemanager)
+gcloud auth application-default login --no-launch-browser
+gcloud auth application-default set-quota-project PROJECT_ID
 ```
 
-Securite : une cle privee ne se colle jamais dans un chat, un ticket ou un fichier
-committe. Si une cle a ete exposee, il faut la revoquer et en generer une nouvelle.
+La seconde commande cree le fichier application_default_credentials.json (type
+"authorized_user") dans le dossier de configuration de gcloud. Le provider Google le
+lit automatiquement quand GOOGLE_APPLICATION_CREDENTIALS n'est pas definie. C'est
+aussi ce fichier qu'on donnera a la pipeline en Phase 2.
+
+Ou est ce fichier ? Cela depend de la machine :
+- KillerCoda / Linux : ~/.config/gcloud/application_default_credentials.json
+- Cloud Shell : dans un dossier temporaire du type /tmp/tmp.XXXX/ (variable
+  CLOUDSDK_CONFIG), affiche par la commande ("Credentials saved to file: ...").
+
+La commande suivante donne le bon chemin dans tous les cas :
+
+```bash
+ADC_FILE="$(gcloud info --format='value(config.paths.global_config_dir)')/application_default_credentials.json"
+echo "$ADC_FILE"
+```
+
+Verifier qu'aucune ligne "export GOOGLE_APPLICATION_CREDENTIALS=..." ne traine dans
+~/.bashrc, sinon la cle du compte de service revient a chaque nouveau terminal.
+
+Securite : ce fichier donne tous les droits du compte principal. Il ne se colle jamais
+dans un chat, un ticket ou un fichier committe. A la fin du lab :
+gcloud auth application-default revoke
 
 ---
 
@@ -195,24 +237,27 @@ committe. Si une cle a ete exposee, il faut la revoquer et en generer une nouvel
 ```bash
 cd 04_terraform-gke/terraform
 cp terraform.tfvars.example terraform.tfvars
-nano terraform.tfvars        # renseigner project_id, region, etc.
+nano terraform.tfvars        # renseigner project_id (region et zone si besoin)
 ```
 
-Sur un projet playground a droits restreints (creation de comptes de service ou de
-roles IAM refusee), ajouter dans terraform.tfvars :
-
-```hcl
-manage_iam = false
-```
+Valeurs par defaut adaptees au playground :
+- region = us-east4 et zone = us-east4-a (le playground n'autorise que des regions US).
+  La zone doit appartenir a la region, sinon le plan s'arrete avec un message clair.
+- manage_iam = false : le compte principal ne peut pas creer de comptes de service.
+  Passer a true uniquement sur un projet ou l'on a les droits d'administration IAM.
 
 ## Etape 2 - Authentification
 
+Avec le compte principal, comme decrit en A.3 :
+
 ```bash
-export GOOGLE_APPLICATION_CREDENTIALS="$PWD/key.json"
+unset GOOGLE_APPLICATION_CREDENTIALS
+gcloud auth application-default login --no-launch-browser
+gcloud auth application-default set-quota-project PROJECT_ID
 gcloud config set project PROJECT_ID
-# Activer les API si ce n'est pas deja fait (Sprint 3)
-gcloud services enable container.googleapis.com compute.googleapis.com artifactregistry.googleapis.com
 ```
+
+Plus besoin d'activer les API a la main : Terraform le fait (apis.tf).
 
 ## Etape 3 - Initialiser
 
@@ -247,7 +292,7 @@ prend plusieurs minutes. A la fin, les outputs s'affichent.
 # La commande exacte est donnee par l'output
 terraform output -raw get_credentials_command
 # puis l'executer, par exemple :
-gcloud container clusters get-credentials odoo-cluster --region europe-west1 --project PROJECT_ID
+gcloud container clusters get-credentials odoo-cluster --region us-east4 --project PROJECT_ID
 
 kubectl get nodes
 ```
@@ -262,7 +307,7 @@ odoo est deja defini dans les manifests ; passer -n ferait echouer le deploiemen
 cd ../../02_02_helm-and-carvel
 
 ytt -f config/ \
-  --data-value odoo.image=europe-west1-docker.pkg.dev/PROJECT_ID/odoo/odoo-custom \
+  --data-value odoo.image=us-east4-docker.pkg.dev/PROJECT_ID/odoo/odoo-custom \
   --data-value odoo.tag=v1 \
   | kapp deploy -a odoo -f -
 
@@ -288,63 +333,149 @@ tourner. Le cluster a deletion_protection = false pour permettre cette suppressi
 La pipeline rejoue la Phase 1 : fmt, init, validate, plan sur une Pull Request, puis
 apply sur main. Le fichier est .github/workflows/terraform.yml.
 
+Elle tourne avec le COMPTE PRINCIPAL, comme la Phase 1 : sur le playground, on ne peut
+ni creer de compte de service ni donner des roles a celui qui existe. On donne donc a
+la pipeline le fichier ADC du compte principal, sous forme de secret GitHub.
+
+## C.0 - Le depot GitHub odoo-infra
+
+Creer un depot vide odoo-infra sur GitHub (prive conseille), puis y pousser le CONTENU
+de 04_terraform-gke/ (et non le dossier lui-meme) :
+
+```bash
+# depuis la racine du depot odoo-devops
+mkdir -p ~/odoo-infra
+cp -r 04_terraform-gke/. ~/odoo-infra/
+cd ~/odoo-infra
+
+git init -b main
+git add .
+git status          # verifier : ni terraform.tfvars, ni *.tfstate, ni .terraform/
+git commit -m "Infrastructure GKE avec Terraform"
+git remote add origin https://github.com/<owner>/odoo-infra.git
+git push -u origin main
+```
+
+Le premier push declenche la pipeline. Elle echouera tant que C.1 a C.3 ne sont pas
+faits : c'est normal, on la relancera ensuite (onglet Actions -> Run workflow).
+
 ## C.1 - L'etat partage dans GCS (prealable indispensable)
 
 En pipeline, l'etat ne peut plus etre local : chaque execution repart sinon d'un etat
-vide. On le met dans un bucket GCS, cree une seule fois a la main :
+vide. On le met dans un bucket GCS, cree une seule fois a la main avec le compte
+principal, depuis la console Google Cloud (console.cloud.google.com, projet du
+playground selectionne en haut) :
+
+1. Menu -> Cloud Storage -> Buckets -> Creer.
+2. Nom : PROJECT_ID-tfstate (unique au monde ; le prefixe PROJECT_ID le garantit).
+3. Emplacement : type "Region", puis us-east4 (la meme region que le cluster).
+4. Classe de stockage : Standard. Controle des acces : Uniforme. Cocher "Empecher
+   l'acces public".
+5. Protection des donnees : cocher "Gestion des versions des objets" (on garde les
+   anciennes versions de l'etat en cas d'erreur).
+6. Creer.
+
+Equivalent en ligne de commande (facultatif) :
 
 ```bash
-gsutil mb -l europe-west1 gs://PROJECT_ID-tfstate
-gsutil versioning set on gs://PROJECT_ID-tfstate
+gcloud storage buckets create gs://PROJECT_ID-tfstate --location=us-east4
+gcloud storage buckets update gs://PROJECT_ID-tfstate --versioning
 ```
 
-Puis decommenter le bloc backend dans backend.tf avec le nom du bucket, et relancer :
+Puis decommenter le bloc backend dans terraform/backend.tf. Le nom du bucket n'y est
+pas ecrit (il change a chaque playground) : on le passe a l'init.
+
+Si le cluster a deja ete cree en Phase 1 (etat local), migrer cet etat dans le bucket
+AVANT la premiere execution de la pipeline, sinon elle essaiera de tout recreer :
 
 ```bash
-terraform init -migrate-state
+cd terraform
+terraform init -migrate-state -backend-config="bucket=PROJECT_ID-tfstate"
 ```
 
-## C.2 - Le compte de service de la pipeline
+Committer et pousser la modification de backend.tf dans odoo-infra.
 
-Terraform cree beaucoup de choses : il lui faut un compte de service PUISSANT, distinct
-du gh-deployer (qui ne fait que deployer des applications). Ce compte tf-admin se cree
-une fois, a la main (Terraform ne peut pas creer le compte sous lequel il tourne) :
+## C.2 - Les identifiants du compte principal
+
+Le fichier ADC genere en A.3 est celui qu'on donne a la pipeline. C'est la SEULE
+etape sans equivalent dans la console : ce fichier ne se cree qu'avec gcloud. On le
+fait dans Cloud Shell (bouton ">_" en haut de la console), deja connecte en
+cloud_user_p_xxx :
 
 ```bash
-export SA=tf-admin
-gcloud iam service-accounts create $SA --display-name="Terraform admin"
-EMAIL="$SA@PROJECT_ID.iam.gserviceaccount.com"
-
-for role in \
-  roles/compute.networkAdmin \
-  roles/container.admin \
-  roles/iam.serviceAccountAdmin \
-  roles/resourcemanager.projectIamAdmin \
-  roles/artifactregistry.admin \
-  roles/iam.serviceAccountUser \
-  roles/storage.admin ; do
-  gcloud projects add-iam-policy-binding PROJECT_ID --member="serviceAccount:$EMAIL" --role="$role"
-done
-
-gcloud iam service-accounts keys create tf-key.json --iam-account="$EMAIL"
-# copier le contenu de tf-key.json dans le secret GitHub TF_SA_KEY, puis :
-rm -f tf-key.json
+gcloud auth application-default login --no-launch-browser
+# Repondre Y, ouvrir le lien, se connecter en cloud_user_p_xxx, coller le code.
+# La commande affiche : "Credentials saved to file: [/tmp/tmp.XXXX/application_default_credentials.json]"
 ```
 
-Note : sur un projet playground, ces roles d'administration peuvent etre refuses. Dans
-ce cas, la Phase 2 n'est pas possible sur ce projet : on reste en Phase 1 manuelle, ce
-qui est deja l'essentiel du sprint.
+Noter le chemin affiche. On recupere ensuite le contenu par l'interface graphique :
 
-## C.3 - Le secret a configurer
+1. Dans Cloud Shell, cliquer sur "Ouvrir l'editeur" (Open Editor).
+2. Menu File -> Open File, coller le chemin note (/tmp/tmp.XXXX/application_default_credentials.json).
+3. Verifier que le fichier contient "type": "authorized_user" et
+   "quota_project_id": "PROJECT_ID".
+4. Tout selectionner (Ctrl+A), copier (Ctrl+C), puis le coller dans le secret GitHub
+   GCP_USER_ADC (C.3). Fermer le fichier sans le modifier.
 
-Dans le depot GitHub (Settings -> Secrets and variables -> Actions) :
-- TF_SA_KEY : le contenu JSON de la cle du compte tf-admin.
+Autre possibilite : menu "..." de Cloud Shell -> Telecharger, en donnant le meme
+chemin. Le fichier arrive sur le PC : le supprimer apres l'avoir colle dans GitHub.
+
+Ne jamais faire de capture d'ecran de ce fichier ni le coller ailleurs que dans
+GitHub.
+
+Le fichier contient un refresh_token : la pipeline obtient ainsi des acces temporaires au nom
+du compte principal, sans mot de passe.
+
+Pourquoi pas google-github-actions/auth : cette action n'accepte que des cles de
+compte de service ou la Workload Identity. La pipeline ecrit donc elle-meme le fichier
+dans le runner et positionne GOOGLE_APPLICATION_CREDENTIALS.
+
+## C.3 - Les secrets et variables a configurer
+
+Dans le depot odoo-infra sur github.com : Settings -> Secrets and variables -> Actions.
+- Onglet "Secrets" -> "New repository secret" : nom GCP_USER_ADC, coller le contenu du
+  fichier, "Add secret".
+- Onglet "Variables" -> "New repository variable" : une par ligne du tableau.
+
+| Type     | Nom             | Valeur                                                  |
+|----------|-----------------|---------------------------------------------------------|
+| Secret   | GCP_USER_ADC    | contenu complet de application_default_credentials.json |
+| Variable | GCP_PROJECT_ID  | ex. playground-s-11-xxxx                                |
+| Variable | TF_STATE_BUCKET | PROJECT_ID-tfstate (le bucket cree en C.1)              |
+| Variable | GCP_REGION      | facultatif, us-east4 par defaut                         |
+| Variable | GCP_ZONE        | facultatif, us-east4-a par defaut (dans GCP_REGION)     |
+
+Ou les retrouve-t-on dans la pipeline :
+- GCP_USER_ADC est ecrit dans un fichier temporaire, designe par
+  GOOGLE_APPLICATION_CREDENTIALS, puis supprime en fin de job.
+- GCP_PROJECT_ID, GCP_REGION et GCP_ZONE deviennent TF_VAR_project_id, TF_VAR_region
+  et TF_VAR_zone : terraform.tfvars n'etant pas committe, c'est ainsi que Terraform
+  recoit ses valeurs. Si on change GCP_REGION, changer aussi GCP_ZONE.
+- TF_STATE_BUCKET est passe a terraform init -backend-config="bucket=...".
+- manage_iam est force a false (TF_VAR_manage_iam) : le compte principal ne peut pas
+  creer de comptes de service.
 
 ## C.4 - Le declenchement
 
 - Pull Request qui touche terraform/** : fmt, init, validate, plan. On relit le plan
   dans l'onglet Actions avant de fusionner.
 - push sur main : apply automatique.
+- workflow_dispatch : relance manuelle depuis l'onglet Actions.
+
+## C.5 - A refaire a chaque nouveau playground
+
+Un playground expire au bout de quelques heures. Le suivant est un NOUVEAU projet avec
+un NOUVEL utilisateur : les identifiants et le bucket de l'ancien ne valent plus rien.
+A chaque nouveau playground :
+
+1. Regenerer le fichier ADC (C.2) et mettre a jour le secret GCP_USER_ADC.
+2. Mettre a jour les variables GCP_PROJECT_ID et TF_STATE_BUCKET (et GCP_REGION /
+   GCP_ZONE si la region change).
+3. Recreer le bucket d'etat (C.1).
+4. Relancer la pipeline (Actions -> Run workflow).
+
+En production, on ne ferait pas ainsi : on utiliserait un compte de service dedie,
+authentifie par Workload Identity Federation (sans cle ni refresh token stocke).
 
 ---
 
@@ -373,12 +504,51 @@ provider Google depuis le registre Terraform.
 
 ### Error 403 : Permission denied (creation de SA ou IAM)
 Le projet (souvent un playground) n'autorise pas la creation de comptes de service ou
-l'attribution de roles. Mettre manage_iam = false dans terraform.tfvars et relancer
-plan puis apply. Le node pool utilisera le compte de service par defaut du projet.
+l'attribution de roles. Verifier que manage_iam = false (valeur par defaut) dans
+terraform.tfvars et relancer plan puis apply. Le node pool utilisera le compte de
+service par defaut du projet.
 
-### Error 403 sur compute ou container
-Les API ne sont pas activees. Lancer :
-gcloud services enable container.googleapis.com compute.googleapis.com
+### Error 403 sur TOUTES les ressources (reseau, depot d'images, comptes de service)
+Terraform tourne sous une identite sans droits, en general la cle du compte de service
+cli-service-account-1 designee par GOOGLE_APPLICATION_CREDENTIALS. Verifier :
+echo "$GOOGLE_APPLICATION_CREDENTIALS"
+Si la variable pointe vers key.json, faire unset GOOGLE_APPLICATION_CREDENTIALS et
+s'authentifier avec le compte principal (A.3).
+
+### Error 403 "API has not been used in project ... or it is disabled"
+Normalement, apis.tf active les API avant tout le reste. Si l'activation vient d'avoir
+lieu, attendre une minute et relancer apply (la propagation peut prendre du temps).
+En dernier recours, les activer a la main dans la console : API et services ->
+Bibliotheque -> rechercher Compute Engine API, Kubernetes Engine API, Artifact
+Registry API -> Activer. Ou en ligne de commande :
+gcloud services enable container.googleapis.com compute.googleapis.com artifactregistry.googleapis.com
+
+### Error 403 "Quota exceeded" (CPUS, SSD_TOTAL_GB, IN_USE_ADDRESSES)
+Le playground a des quotas faibles. Verifier node_count = 1 et que les noeuds sont bien
+dans une seule zone (variable zone). Detruire les clusters d'essais precedents.
+
+### Precondition failed : "La variable zone doit appartenir a la region"
+La zone ne correspond pas a la region (ex. region us-central1 avec zone us-east4-a).
+Aligner les deux dans terraform.tfvars, ou GCP_REGION / GCP_ZONE en pipeline.
+
+### cat ~/.config/gcloud/application_default_credentials.json : No such file or directory
+Cas de Cloud Shell : la configuration gcloud est dans un dossier temporaire
+(/tmp/tmp.XXXX/, variable CLOUDSDK_CONFIG). Utiliser le chemin donne par la commande
+(A.3) : $(gcloud info --format='value(config.paths.global_config_dir)').
+Ce dossier est vide a chaque redemarrage de Cloud Shell : refaire alors
+gcloud auth application-default login avant de relancer Terraform en local.
+
+### Pipeline : erreur sur le projet (project vide ou introuvable)
+La variable GitHub GCP_PROJECT_ID n'est pas definie (C.3). terraform.tfvars n'est pas
+committe, la pipeline ne recoit ses valeurs que par les variables TF_VAR_xxx.
+
+### Pipeline : invalid_grant ou "Token has been expired or revoked"
+Le secret GCP_USER_ADC vient d'un ancien playground, ou les ADC ont ete revoquees.
+Regenerer le fichier (C.2) et mettre a jour le secret.
+
+### Pipeline : le plan veut recreer un cluster qui existe deja
+L'etat de la Phase 1 est reste local. Le migrer dans le bucket (C.1,
+terraform init -migrate-state).
 
 ### Le cluster se cree mais kubectl ne repond pas
 Executer la commande get-credentials (output get_credentials_command), et verifier
@@ -402,7 +572,9 @@ Verifier deletion_protection = false dans gke.tf (c'est le cas ici).
 4. Que sont les plages secondaires du sous-reseau, et a quoi servent-elles en VPC-native ?
 5. Comment Terraform connait-il l'ordre de creation du VPC, du sous-reseau et du cluster ?
 6. Que fait la variable manage_iam, et quand la mettre a false ?
-7. Ou est stockee l'authentification Google, et pourquoi pas dans le code ?
+7. Ou est stockee l'authentification Google (en local et en pipeline), et pourquoi pas
+   dans le code ?
 8. Pourquoi deploie-t-on l'application avec kapp SANS l'option -n ?
-9. Quels roles le compte de service tf-admin doit-il avoir, et pourquoi sont-ils larges ?
+9. Pourquoi la pipeline utilise-t-elle le compte principal plutot qu'un compte de
+   service, et que ferait-on en production ?
 10. Qu'est-ce qui, cree a la main au Sprint 3, est desormais gere par Terraform ici ?

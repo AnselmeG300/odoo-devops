@@ -7,20 +7,42 @@ name: Terraform - Infrastructure GKE
 #   - sur une Pull Request : fmt, init, validate, plan (on regarde, on n'applique pas)
 #   - sur un push main      : apply (on applique reellement)
 #
-# Prerequis : l'etat doit etre dans un bucket GCS (backend.tf decommente), sinon
-# chaque execution repart d'un etat vide. Voir le README, Partie C.
+# Ce fichier vit dans le depot GitHub SEPARE odoo-infra, dont la racine est le
+# contenu du dossier 04_terraform-gke/ (voir le README, Partie C).
+#
+# Authentification : avec le COMPTE PRINCIPAL du projet (pas de compte de
+# service, le playground ne permet ni d'en creer ni de lui donner des roles).
+# Le secret GCP_USER_ADC contient le fichier application_default_credentials.json
+# genere par "gcloud auth application-default login".
+#
+# Prerequis : le bucket GCS de l'etat existe et le bloc backend de backend.tf est
+# decommente, sinon chaque execution repart d'un etat vide.
 # =============================================================================
 
 on:
   push:
     branches: [main]
-    paths: ['04_terraform-gke/terraform/**']
+    paths:
+      - 'terraform/**'
+      - '.github/workflows/terraform.yml'
   pull_request:
-    paths: ['04_terraform-gke/terraform/**']
+    paths:
+      - 'terraform/**'
+      - '.github/workflows/terraform.yml'
   workflow_dispatch:
 
 env:
-  TF_WORKING_DIR: 04_terraform-gke/terraform
+  TF_WORKING_DIR: terraform
+  # Variables Terraform passees par l'environnement (terraform.tfvars n'est pas
+  # committe). TF_VAR_xxx alimente la variable Terraform "xxx".
+  # Le "|| valeur" evite de passer une chaine vide si la variable GitHub
+  # n'est pas definie (une chaine vide ecraserait la valeur par defaut).
+  TF_VAR_project_id: ${{ vars.GCP_PROJECT_ID }}
+  TF_VAR_region: ${{ vars.GCP_REGION || 'us-east4' }}
+  TF_VAR_zone: ${{ vars.GCP_ZONE || 'us-east4-a' }}
+  # Le compte principal ne peut pas creer de comptes de service : on ne gere
+  # pas l'IAM, le node pool utilise le compte de service par defaut du projet.
+  TF_VAR_manage_iam: "false"
 
 jobs:
   terraform:
@@ -37,17 +59,21 @@ jobs:
         with:
           terraform_version: 1.9.8
 
-      - name: S'authentifier aupres de Google Cloud
-        uses: google-github-actions/auth@v2
-        with:
-          # cle JSON du compte de service Terraform (secret GitHub)
-          credentials_json: ${{ secrets.TF_SA_KEY }}
+      # google-github-actions/auth n'accepte que des cles de compte de service ou
+      # la Workload Identity : on pose donc nous-memes le fichier d'identifiants
+      # du compte principal, puis on le designe au provider Google.
+      - name: S'authentifier aupres de Google Cloud (compte principal)
+        env:
+          ADC: ${{ secrets.GCP_USER_ADC }}
+        run: |
+          printf '%s' "$ADC" > "$RUNNER_TEMP/adc.json"
+          echo "GOOGLE_APPLICATION_CREDENTIALS=$RUNNER_TEMP/adc.json" >> "$GITHUB_ENV"
 
       - name: Verifier le formatage
         run: terraform fmt -check -recursive
 
       - name: Initialiser (backend GCS)
-        run: terraform init -input=false
+        run: terraform init -input=false -backend-config="bucket=${{ vars.TF_STATE_BUCKET }}"
 
       - name: Valider la configuration
         run: terraform validate
@@ -58,3 +84,7 @@ jobs:
       - name: Appliquer (sur main uniquement)
         if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
         run: terraform apply -auto-approve -input=false
+
+      - name: Supprimer le fichier d'identifiants
+        if: always()
+        run: rm -f "$RUNNER_TEMP/adc.json"

@@ -1,11 +1,12 @@
 # Copier ce fichier en terraform.tfvars et remplir avec tes valeurs.
 # terraform.tfvars ne doit PAS etre committe (voir .gitignore).
 
-project_id = "mon-projet-gcp"      # ex. playground-s-11-xxxx
-region     = "europe-west1"
+project_id   = "mon-projet-gcp" # ex. playground-s-11-xxxx
+region       = "us-east4"       # region autorisee par le playground
+zone         = "us-east4-a"     # zone des noeuds, dans la region ci-dessus
 cluster_name = "odoo-cluster"
 environment  = "lab"
 
-# Sur un projet playground a droits restreints (creation de SA / IAM bloquee),
-# passer manage_iam a false :
-# manage_iam = false
+# Le playground interdit la creation de comptes de service : on laisse false
+# (valeur par defaut). Passer a true sur un projet ou l'on a les droits IAM.
+manage_iam = false

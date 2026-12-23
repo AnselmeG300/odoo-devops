@@ -13,6 +13,9 @@
 resource "google_compute_network" "vpc" {
   name                    = "${var.cluster_name}-vpc"
   auto_create_subnetworks = false
+
+  # L'API Compute doit etre activee avant (voir apis.tf).
+  depends_on = [google_project_service.apis]
 }
 
 # Le sous-reseau, dans la region choisie, avec ses deux plages secondaires.

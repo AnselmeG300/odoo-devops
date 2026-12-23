@@ -16,6 +16,8 @@ resource "google_service_account" "gke_nodes" {
   count        = var.manage_iam ? 1 : 0
   account_id   = "${var.cluster_name}-nodes"
   display_name = "Compte de service des noeuds GKE (${var.cluster_name})"
+
+  depends_on = [google_project_service.apis]
 }
 
 # Roles minimaux pour les noeuds : journaux, metriques, lecture des images.
@@ -38,6 +40,8 @@ resource "google_service_account" "deployer" {
   count        = var.manage_iam ? 1 : 0
   account_id   = "gh-deployer"
   display_name = "Deployeur GitHub Actions"
+
+  depends_on = [google_project_service.apis]
 }
 
 # Droits de la pipeline : deployer sur GKE + pousser des images.

@@ -11,10 +11,21 @@ variable "project_id" {
   description = "Identifiant du projet GCP (ex. playground-s-11-xxxx)"
 }
 
+# Le playground n'autorise que certaines regions US (us-east4 par exemple).
 variable "region" {
   type        = string
-  description = "Region GCP ou creer le reseau et le cluster"
-  default     = "europe-west1"
+  description = "Region GCP ou creer le reseau, le cluster et le depot d'images"
+  default     = "us-east4"
+}
+
+# Zone unique ou placer les noeuds. Le cluster reste regional (plan de controle
+# replique), mais ses noeuds ne sont crees que dans cette zone : 1 noeud au lieu
+# de 1 par zone (3), pour rester dans les quotas du playground.
+# Doit appartenir a la region (ex. us-east4-a pour us-east4).
+variable "zone" {
+  type        = string
+  description = "Zone des noeuds du cluster (doit appartenir a la region)"
+  default     = "us-east4-a"
 }
 
 variable "cluster_name" {
@@ -42,14 +53,15 @@ variable "node_count" {
 }
 
 # Interrupteur pour les projets playground a droits restreints.
-# true  : Terraform cree les comptes de service et les roles IAM (projet complet).
-# false : Terraform NE cree NI comptes de service NI IAM (les noeuds utilisent
-#         le compte de service par defaut du projet). A utiliser quand le projet
-#         n'autorise pas la creation de SA ou l'attribution de roles IAM.
+# false (defaut) : Terraform NE cree NI comptes de service NI IAM (les noeuds
+#         utilisent le compte de service par defaut du projet). C'est le cas du
+#         playground : le compte principal ne peut pas creer de SA.
+# true  : Terraform cree les comptes de service et les roles IAM (projet ou
+#         l'on a les droits d'administration IAM).
 variable "manage_iam" {
   type        = bool
   description = "Gerer les comptes de service et les roles IAM via Terraform"
-  default     = true
+  default     = false
 }
 
 # Plages d'adresses du sous-reseau et des plages secondaires (VPC-native).

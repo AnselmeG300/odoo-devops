@@ -9,4 +9,7 @@ resource "google_artifact_registry_repository" "odoo" {
   repository_id = "odoo"
   format        = "DOCKER"
   description   = "Images Odoo EAZY Training"
+
+  # L'API Artifact Registry doit etre activee avant (voir apis.tf).
+  depends_on = [google_project_service.apis]
 }
